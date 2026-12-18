@@ -1,0 +1,1163 @@
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+public class FootballPrototype : MonoBehaviour
+{
+    class Oyuncu
+    {
+        public int takim, sira, no;
+        public Vector2 ev, poz;
+        public float bekle;
+        public Vector2 surus, kayma;          // anlık hız, kişisel koşu
+        public float tempo, ivme, sure, faz;  // oyuncuya özel özellikler
+        public Transform gorsel;
+        public int sari;
+        public bool atildi;
+        public float kayarak;
+    }
+
+    readonly Vector2[] dizilis = {
+        new(4,34), new(20,10), new(18,26), new(18,42), new(20,58),
+        new(38,10), new(35,27), new(35,41), new(38,58), new(50,26), new(50,42) };
+
+    readonly List<Oyuncu> oyuncular = new();
+    Oyuncu sen, sahip, atan, son, atici;
+    readonly HashSet<Oyuncu> ofsayttakiler = new();
+    readonly Transform[] hakemler = new Transform[3], bayraklar = new Transform[3];
+    readonly Vector2[] hakemHiz = new Vector2[3];
+    readonly float[] bayrakSure = new float[3];
+    Vector2 nokta;
+    float koruma;
+    Vector2 top = new(52.5f, 34), hiz;
+    Transform topGorsel;
+    Sprite kare, yuvarlak;
+    Camera kamera;
+    int golKirmizi, golBeyaz, golSen, sutSen, pasSen, oyunHizi = 1;
+    float topH, hizH, falso, olu, sarj, ilave = -1;
+    int devre = 1, golTakim = -1;
+    string tur = "";
+    bool bekleyen, direktYok, bitti;
+    public float TopYuksekligi => topH;
+    float dakika, dusun = 1, puan = 6;
+    bool dur, sut;
+    Vector2 yonTusu, bakisYonu = Vector2.right;
+    bool depar;
+    string olay = "WASD: koş   Shift: depar   Boşluk: şut (basılı tut) / top kap   E: pas   F: havadan   C: kayarak";
+
+    void Start()
+    {
+        kare = SpriteYap(false);
+        yuvarlak = SpriteYap(true);
+        KameraKur();
+        SahaCiz();
+
+        for (int t = 0; t < 2; t++)
+            for (int i = 0; i < 11; i++)
+            {
+                var ev = dizilis[i];
+                if (t == 1) ev.x = 105 - ev.x;
+                var o = new Oyuncu { takim = t, sira = i, no = t == 0 || i == 0 ? i + 1 : new[] { 1, 27, 45, 83, 4, 8, 34, 90, 18, 9, 11 }[i], ev = ev,
+                    tempo = Random.Range(0.85f, 1.15f), ivme = Random.Range(8f, 16f), faz = Random.Range(0f, 6.28f) };
+                if (t == 0 && i == 9) { o.no = 10; sen = o; }
+                var renk = i == 0 ? (t == 0 ? new Color(0.1f, 0.6f, 0.75f) : new Color(0.65f, 0.85f, 0.15f))
+                                  : (t == 0 ? new Color(0.75f, 0.12f, 0.15f) : Color.white);
+                o.gorsel = Ciz(yuvarlak, ev, new Vector2(2.6f, 2.6f), renk, 10).transform;
+                if (o == sen) // sarı halka
+                    Ciz(yuvarlak, ev, Vector2.one * 1.4f, Color.yellow, 9).transform.SetParent(o.gorsel, false);
+                if (o == sen) o.gorsel.GetChild(0).localPosition = Vector3.zero;
+                oyuncular.Add(o);
+            }
+
+        topGorsel = Ciz(yuvarlak, top, Vector2.one * 1.2f, Color.black, 20).transform;
+        var ic = Ciz(yuvarlak, top, Vector2.one * 0.75f, Color.white, 21).transform;
+        ic.SetParent(topGorsel, false);
+        ic.localPosition = Vector3.zero;
+        // 0: orta hakem, 1: alt yan hakem, 2: üst yan hakem
+        Vector2[] ilk = { new(45, 28), new(70, -1.5f), new(35, 69.5f) };
+        for (int i = 0; i < 3; i++)
+        {
+            hakemler[i] = Ciz(yuvarlak, ilk[i], new Vector2(2.6f, 2.6f), new Color(0.09f, 0.09f, 0.1f), 10).transform;
+            if (i == 0) continue;
+            bayraklar[i] = Ciz(kare, ilk[i], new Vector2(0.55f, 0.4f), new Color(1, 0.35f, 0), 11).transform;
+            bayraklar[i].SetParent(hakemler[i], false);
+            bayraklar[i].localScale = new Vector3(0.55f, 0.4f, 1);
+        }
+
+        Santra(0);
+        gameObject.AddComponent<Stadyum3D>(); // 3D görüntü
+    }
+
+    Sprite SpriteYap(bool daire)
+    {
+        var doku = new Texture2D(64, 64);
+        for (int x = 0; x < 64; x++)
+            for (int y = 0; y < 64; y++)
+                doku.SetPixel(x, y, !daire || Vector2.Distance(new Vector2(x, y), new Vector2(31.5f, 31.5f)) <= 31.5f
+                    ? Color.white : Color.clear);
+        doku.Apply();
+        return Sprite.Create(doku, new Rect(0, 0, 64, 64), new Vector2(0.5f, 0.5f), 64);
+    }
+
+    SpriteRenderer Ciz(Sprite s, Vector2 poz, Vector2 boyut, Color renk, int katman)
+    {
+        var r = new GameObject("Sekil").AddComponent<SpriteRenderer>();
+        r.sprite = s;
+        r.color = renk;
+        r.sortingOrder = katman;
+        r.transform.position = poz;
+        r.transform.localScale = boyut;
+        return r;
+    }
+
+    void KameraKur()
+    {
+        kamera = Camera.main;
+        if (kamera == null) kamera = new GameObject("Kamera").AddComponent<Camera>();
+        kamera.orthographic = false;
+        kamera.clearFlags = CameraClearFlags.SolidColor;
+        kamera.backgroundColor = new Color(0.1f, 0.18f, 0.12f);
+        var yer = new Vector3(52.5f, -83.82f, -82.96f);
+        kamera.transform.position = yer;
+        kamera.transform.rotation = Quaternion.LookRotation(new Vector3(0, 0.7971f, 0.6039f), Vector3.up);
+    }
+
+    void Cizgi(float x1, float y1, float x2, float y2)
+    {
+        Vector2 a = new(x1, y1), b = new(x2, y2), f = b - a;
+        var r = Ciz(kare, (a + b) / 2, new Vector2(f.magnitude + 0.25f, 0.25f), Color.white, 1);
+        r.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(f.y, f.x) * Mathf.Rad2Deg);
+    }
+
+    void Kutu(float x, float y, float g, float y2)
+    {
+        Cizgi(x, y, x + g, y); Cizgi(x + g, y, x + g, y + y2);
+        Cizgi(x + g, y + y2, x, y + y2); Cizgi(x, y + y2, x, y);
+    }
+
+    void SahaCiz()
+    {
+        for (int i = 0; i < 14; i++) // çim şeritleri
+            Ciz(kare, new Vector2(i * 7.5f + 3.75f, 34), new Vector2(7.5f, 68),
+                i % 2 == 0 ? new Color(0.27f, 0.49f, 0.2f) : new Color(0.31f, 0.55f, 0.23f), 0);
+        Ciz(kare, new Vector2(52.5f, 74), new Vector2(115, 7), new Color(0.07f, 0.19f, 0.36f), 0);
+
+        Kutu(0, 0, 105, 68);
+        Cizgi(52.5f, 0, 52.5f, 68);
+        Kutu(0, 13.85f, 16.5f, 40.3f); Kutu(88.5f, 13.85f, 16.5f, 40.3f);
+        Kutu(0, 24.85f, 5.5f, 18.3f); Kutu(99.5f, 24.85f, 5.5f, 18.3f);
+        Kutu(-2.5f, 29f, 2.5f, 7.32f); Kutu(105, 29f, 2.5f, 7.32f);
+        for (int i = 0; i < 40; i++)
+        {
+            float a = i * Mathf.PI / 20, b = (i + 1) * Mathf.PI / 20;
+            Cizgi(52.5f + 9.15f * Mathf.Cos(a), 34 + 9.15f * Mathf.Sin(a),
+                  52.5f + 9.15f * Mathf.Cos(b), 34 + 9.15f * Mathf.Sin(b));
+        }
+    }
+
+    void Update()
+    {
+        float yatay = 0.39f; // ekran kenarları kale filelerinin hemen dışında
+        kamera.fieldOfView = 2 * Mathf.Atan(Mathf.Clamp(yatay / kamera.aspect, 0.155f, 0.4f)) * Mathf.Rad2Deg;
+
+        TuslariOku();
+
+        for (int i = 0; i < oyunHizi && !dur && !bitti; i++)
+            Guncelle(Mathf.Min(Time.deltaTime, 0.05f));
+
+        foreach (var o in oyuncular) o.gorsel.position = o.poz;
+        HakemleriGuncelle();
+        topGorsel.position = top;
+    }
+
+    void TuslariOku()
+    {
+        var k = Keyboard.current;
+        if (k == null || dur || bitti || sen.atildi) return;
+        yonTusu = new Vector2(
+            (k.dKey.isPressed || k.rightArrowKey.isPressed ? 1 : 0) - (k.aKey.isPressed || k.leftArrowKey.isPressed ? 1 : 0),
+            (k.wKey.isPressed || k.upArrowKey.isPressed ? 1 : 0) - (k.sKey.isPressed || k.downArrowKey.isPressed ? 1 : 0)).normalized;
+        depar = k.leftShiftKey.isPressed;
+        if (yonTusu != Vector2.zero) bakisYonu = yonTusu;
+
+        if (sahip == sen)
+        {
+            if (k.spaceKey.wasPressedThisFrame) sarj = 0.01f;
+            else if (k.spaceKey.isPressed && sarj > 0) sarj += Time.deltaTime;
+            if (sarj > 0 && k.spaceKey.wasReleasedThisFrame) SutCek(sen, Mathf.Clamp01(sarj / 0.8f));
+            else if (k.eKey.wasPressedThisFrame) PasVer(sen, false);
+            else if (k.fKey.wasPressedThisFrame) PasVer(sen, true);
+        }
+        else
+        {
+            sarj = 0;
+            if (sen.bekle > 0 || bekleyen || atici != null) return;
+            if (k.cKey.wasPressedThisFrame) sen.kayarak = 0.35f;
+            bool rakipte = sahip != null && sahip.takim != 0 && koruma <= 0;
+            float uzak = rakipte ? Vector2.Distance(sen.poz, sahip.poz) : 99;
+            if (sen.kayarak > 0 && uzak < 1.8f) { sen.kayarak = 0; sen.bekle = 1; Mudahale(sen, sahip, true); }
+            else if (k.spaceKey.wasPressedThisFrame && uzak < 2.8f) { sen.bekle = 0.6f; Mudahale(sen, sahip, false); }
+        }
+    }
+
+    Vector2 Kale(int takim) => new(takim == 0 ? 105 : 0, 34);
+    IEnumerable<Oyuncu> Rakipler(Oyuncu p) => oyuncular.Where(o => o.takim != p.takim && !o.atildi);
+    float Bosluk(Oyuncu p) => Rakipler(p).Min(r => Vector2.Distance(p.poz, r.poz));
+
+    void Guncelle(float dt)
+    {
+        dakika += dt * 0.5f; // 90 dakika = 3 gerçek dakika
+        var s = sahip;
+        var kovalayan = new[] { 0, 1 }.Select(t => oyuncular
+            .Where(p => p != sen && p.takim == t && p.sira > 0 && p.bekle <= 0 && !p.atildi)
+            .OrderBy(p => Vector2.Distance(p.poz, top)).Take(s == null ? 1 : 2).ToList()).ToArray();
+
+        foreach (var p in oyuncular)
+        {
+            if (p.atildi) continue;
+            p.bekle -= dt;
+            p.kayarak -= dt;
+            p.sure -= dt;
+            p.faz += dt * p.tempo * 2;
+            if (p.sure <= 0) YeniKosu(p);
+            Hareket(p, s, kovalayan[p.takim], dt);
+        }
+
+        koruma -= dt;
+        olu -= dt;
+        if (golTakim >= 0) // top ağlarda, sevinç süresi
+        {
+            TopFizigi(dt);
+            float ic = top.x > 52.5f ? 105 : -3;
+            top = new Vector2(Mathf.Clamp(top.x, ic, ic + 3), Mathf.Clamp(top.y, 29.2f, 38.8f));
+            hiz *= 1 - 3 * dt;
+            if (olu <= 0) Santra(1 - golTakim);
+            return;
+        }
+        Sure();
+        if (atici != null) // duran top: top noktaya yuvarlanır, atıcı yürür
+        {
+            top = Vector2.MoveTowards(top, nokta, 25 * dt);
+            topH = Mathf.MoveTowards(topH, 0, 8 * dt);
+            if (olu <= 0 && top == nokta && Vector2.Distance(atici.poz, nokta) < 0.9f)
+            {
+                sahip = son = atici;
+                atici = null;
+                bekleyen = true;
+                koruma = 1.5f;
+                dusun = 1.5f;
+                if (sahip == sen) olay = "Atış senin!";
+            }
+            return;
+        }
+
+        var onceki = top;
+        if (s != null)
+        {
+            bool elde = (bekleyen && tur == "tac") || (s.sira == 0 && koruma > 0 && !bekleyen && CezaSahasinda(s.takim, s.poz));
+            var yonV = s == sen ? bakisYonu : s.surus.sqrMagnitude > 0.5f ? s.surus.normalized : new Vector2(s.takim == 0 ? 1 : -1, 0);
+            if (bekleyen) { top = Vector2.MoveTowards(top, nokta, 10 * dt); hiz = Vector2.zero; }
+            else // sürüş: top ayağın önünde dokunuşlarla gider
+            {
+                float ara = elde ? 0.5f : 0.9f + Mathf.Abs(Mathf.Sin(s.faz * 4)) * Mathf.Clamp01(s.surus.magnitude / 8) * 1.1f;
+                hiz = Vector2.MoveTowards(hiz, s.surus + (s.poz + yonV * ara - top) * 12, 120 * dt);
+                top += hiz * dt;
+            }
+            topH = Mathf.MoveTowards(topH, elde ? 1.2f : 0, 6 * dt);
+            hizH = falso = 0;
+            if (!bekleyen && Sinirlar(onceki)) return;
+            var rakip = Rakipler(s).FirstOrDefault(r => r.bekle <= 0 && Vector2.Distance(r.poz, s.poz) < 1.6f);
+            if (rakip != null && koruma <= 0 && !bekleyen && Random.value < dt * 1.2f)
+            { rakip.bekle = 0.8f; Mudahale(rakip, s, false); return; }
+            dusun -= dt;
+            if (s == sen || dusun > 0) return; // kararı sen verirsin
+            if (bekleyen && (tur == "tac" || tur == "aut" || tur == "santra")) PasVer(s, tur == "aut");
+            else if (tur == "korner" && bekleyen) PasVer(s, true);
+            else if (Vector2.Distance(s.poz, Kale(s.takim)) < 24) SutCek(s, Random.value);
+            else if (bekleyen || Bosluk(s) < 6 || Random.value < 0.5f) PasVer(s, false);
+            else dusun = 0.6f;
+            return;
+        }
+
+        TopFizigi(dt);
+        if (Sinirlar(onceki)) return;
+
+        foreach (var p in oyuncular)
+        {
+            bool kaleci = p.sira == 0 && CezaSahasinda(p.takim, p.poz);
+            if (p.atildi || p.bekle > 0 || topH > (kaleci ? 2.6f : 1.9f)
+                || Vector2.Distance(p.poz, top) > (kaleci ? 2.2f : p == sen ? 1.9f : 1.4f)) continue;
+            if (kaleci && sut && Random.value < 0.35f) { p.bekle = 0.5f; continue; }
+            if (hiz.magnitude > (kaleci ? 20 : 18)) // çok sert top seker
+            {
+                hiz = Vector2.Reflect(hiz, (top - p.poz).normalized) * 0.35f;
+                hizH = 2.5f; p.bekle = 0.4f; sut = false; son = p; direktYok = false;
+                if (kaleci) olay = "Kurtarış!";
+                break;
+            }
+            TopuAl(p);
+            break;
+        }
+    }
+
+    void TopFizigi(float dt)
+    {
+        if (topH > 0 || hizH > 0) // havada: yer çekimi ve sekme
+        {
+            hizH -= 9.81f * dt;
+            topH += hizH * dt;
+            if (topH <= 0)
+            {
+                topH = 0;
+                if (hizH < -1.5f) { hizH *= -0.6f; hiz *= 0.85f; }
+                else hizH = 0;
+            }
+            hiz *= 1 - 0.12f * dt;
+        }
+        else hiz = Vector2.MoveTowards(hiz, Vector2.zero, (1.2f + hiz.magnitude * 0.25f) * dt); // çim sürtünmesi
+        hiz += new Vector2(-hiz.y, hiz.x) * falso * dt;
+        falso *= 1 - dt;
+        top += hiz * dt;
+    }
+
+    // Direk, gol, korner, aut, taç
+    bool Sinirlar(Vector2 onceki)
+    {
+        bool sag = onceki.x < 105 && top.x >= 105, sol = onceki.x > 0 && top.x <= 0;
+        if (sag || sol)
+        {
+            bool direk = (Mathf.Abs(top.y - 29f) < 0.3f || Mathf.Abs(top.y - 39f) < 0.3f) && topH < 3.45f;
+            bool arada = top.y > 29f && top.y < 39f;
+            if (direk || (arada && Mathf.Abs(topH - 3.3f) < 0.25f))
+            {
+                top = onceki; hiz.x *= -0.6f; sahip = null; sut = false; olay = "Direk!";
+                return false;
+            }
+            if (arada && topH < 3.3f)
+            {
+                int t = sag ? 0 : 1;
+                if (direktYok && son != null) { DuranTop(1 - son.takim, new Vector2(sag ? 99.5f : 5.5f, 34), "aut"); return true; }
+                if (t == 0) golKirmizi++; else golBeyaz++;
+                if (atan == sen && t == 0) { golSen++; puan += 1.2f; }
+                olay = son != null && son.takim != t ? "Kendi kalesine gol!" : atan == sen ? "GOOOL! Sen attın!" : "GOOOL!";
+                golTakim = t; olu = 3; sahip = null; sut = false;
+                return true;
+            }
+        }
+        int sonTakim = son != null ? son.takim : 0;
+        if (top.x < -0.15f || top.x > 105.15f)
+        {
+            int t = top.x > 105 ? 0 : 1;
+            if (sonTakim != t) DuranTop(t, new Vector2(t == 0 ? 104.8f : 0.2f, top.y > 34 ? 67.8f : 0.2f), "korner");
+            else DuranTop(1 - t, new Vector2(t == 0 ? 99.5f : 5.5f, 34), "aut");
+            Bayrak(t == 0 ? 1 : 2);
+            return true;
+        }
+        if (top.y < -0.15f || top.y > 68.15f)
+        {
+            DuranTop(1 - sonTakim, new Vector2(Mathf.Clamp(top.x, 0, 105), top.y > 34 ? 67.9f : 0.1f), "tac");
+            Bayrak(top.y > 34 ? 2 : 1);
+            return true;
+        }
+        return false;
+    }
+
+    void Sure()
+    {
+        dakika += Time.deltaTime > 0 ? Mathf.Min(Time.deltaTime, 0.05f) * 0.5f : 0;
+        if (ilave < 0 && dakika >= 45 * devre) { ilave = Random.Range(1, 6); olay = "Uzatma: +" + ilave; }
+        if (ilave < 0 || dakika < 45 * devre + ilave || tur == "penalti") return;
+        if (devre == 2) { bitti = true; olay = "Maç bitti!"; return; }
+        devre = 2; dakika = 45; ilave = -1;
+        Santra(1);
+        dur = true;
+        olay = "Devre arası - devam et";
+    }
+
+    bool CezaSahasinda(int savunan, Vector2 p) =>
+        (savunan == 0 ? p.x < 16.5f : p.x > 88.5f) && p.y > 13.85f && p.y < 54.15f;
+
+    void Mudahale(Oyuncu d, Oyuncu s, bool kayma)
+    {
+        bool arkadan = s.surus.sqrMagnitude > 1 && Vector2.Dot((d.poz - s.poz).normalized, s.surus.normalized) < -0.5f;
+        float faul = kayma ? (arkadan ? 0.75f : 0.3f) : d == sen ? (arkadan ? 0.4f : 0.12f) : (arkadan ? 0.2f : 0.06f);
+        if (Random.value >= faul)
+        {
+            if (d != sen || Random.value < 0.65f) { s.bekle = 1; TopuAl(d); if (d == sen) puan += 0.15f; }
+            return;
+        }
+        var yer = s.poz;
+        bool penalti = CezaSahasinda(d.takim, yer);
+        DuranTop(s.takim, penalti ? new Vector2(d.takim == 0 ? 11 : 94, 34) : yer, penalti ? "penalti" : "frikik", s);
+        string kart = "";
+        bool direkt = kayma && arkadan && Random.value < 0.15f;
+        if (d.sira > 0 && (direkt || (kayma && arkadan) || Random.value < 0.15f))
+        {
+            if (!direkt) d.sari++;
+            kart = " - Sarı kart: " + d.no;
+            if (direkt || d.sari >= 2)
+            {
+                d.atildi = true;
+                d.poz = new Vector2(-80, -80);
+                kart = " - KIRMIZI KART: " + d.no;
+            }
+        }
+        if (d == sen) puan -= 0.3f;
+        olay = (penalti ? "PENALTI!" : "Faul, serbest vuruş") + kart;
+    }
+
+    // Her oyuncu 0,6 - 2,5 saniyede bir kendi koşusunu seçer
+    void YeniKosu(Oyuncu p)
+    {
+        p.sure = Random.Range(0.6f, 2.5f);
+        float ileri = p.sira >= 9 ? 14 : p.sira >= 5 ? 9 : 4; // forvet, orta saha, defans
+        p.kayma = new Vector2(Random.Range(-0.4f, 1f) * ileri * (p.takim == 0 ? 1 : -1), Random.Range(-7f, 7f));
+    }
+
+    void Hareket(Oyuncu p, Oyuncu s, List<Oyuncu> kovalayan, float dt)
+    {
+        if (bekleyen && p == sahip) { p.surus = Vector2.zero; return; }
+        if (p == atici) // atışı kullanacak oyuncu topa gider
+        {
+            p.surus = Vector2.MoveTowards(p.surus, (nokta - p.poz).normalized * 6, 30 * dt);
+            p.poz += p.surus * dt;
+            return;
+        }
+        if (p == sen) // klavye kontrolü
+        {
+            float tus = (depar ? 8 : 5.5f) * (p.bekle > 0 ? 0.6f : 1);
+            p.surus = Vector2.MoveTowards(p.surus, yonTusu * tus, 30 * dt);
+            if (p.kayarak > 0) p.surus = bakisYonu * 11;
+            p.poz += p.surus * dt;
+            p.poz = new Vector2(Mathf.Clamp(p.poz.x, 0.5f, 104.5f), Mathf.Clamp(p.poz.y, 0.5f, 67.5f));
+            if (atici != null || bekleyen) p.poz = Mesafe(p, p.poz);
+            return;
+        }
+        int yon = p.takim == 0 ? 1 : -1;
+        Vector2 hedef;
+        float surat = 3.8f;
+
+        if (p.sira == 0) // kaleci topa göre açı kapatır
+        {
+            hedef = new Vector2(p.ev.x + yon * Mathf.Clamp(Mathf.Abs(top.x - p.ev.x) * 0.06f - 1, 0, 4),
+                                Mathf.Lerp(34, top.y, 0.25f));
+            surat = 5;
+            if (sut) { hedef.y = Mathf.Clamp(top.y, 29.2f, 38.8f); surat = 6.5f; }
+        }
+        else if (p == s) // top sürerken rakipten kaçar, yalpalar
+        {
+            var rakip = Rakipler(p).OrderBy(r => (r.poz - p.poz).sqrMagnitude).First();
+            var kac = p.poz - rakip.poz;
+            var gidis = (Kale(p.takim) - p.poz).normalized
+                        + kac.normalized * Mathf.Clamp01(1 - kac.magnitude / 9)
+                        + new Vector2(0, Mathf.Sin(p.faz * 1.7f) * 0.5f);
+            hedef = p.poz + gidis.normalized * 5;
+            surat = 4.6f;
+        }
+        else if (atici == null && kovalayan.Contains(p) && (s == null || s.takim != p.takim)) // pres
+        {
+            hedef = s == null ? top + hiz * 0.35f : top;
+            surat = 6.2f;
+        }
+        else
+        {
+            bool hucum = s != null ? s.takim == p.takim : atan != null && atan.takim == p.takim;
+            hedef = new Vector2(p.ev.x + (top.x - 52.5f) * 0.55f, p.ev.y + (top.y - 34) * 0.25f);
+            if (hucum)
+            {
+                hedef += p.kayma + new Vector2(8 * yon, 0); // boşa koşu
+                if (Mathf.Sin(p.faz * 0.4f) < 0.85f) // çoğunlukla ofsayta düşmemeye çalışır
+                {
+                    float c = OfsaytCizgisi(p.takim);
+                    hedef.x = p.takim == 0 ? Mathf.Min(hedef.x, c - 0.8f) : Mathf.Max(hedef.x, c + 0.8f);
+                }
+            }
+            else
+            {
+                var adam = Rakipler(p).Where(r => r.sira > 0)
+                    .OrderBy(r => (r.poz - hedef).sqrMagnitude).First();
+                if (Vector2.Distance(adam.poz, hedef) < 14) // adam markajı
+                    hedef = Vector2.Lerp(hedef, adam.poz - new Vector2(yon * 2, 0), 0.7f);
+                hedef += p.kayma * 0.2f;
+                if (p.sira <= 4) // dörtlü savunma hattı birlikte çıkar, birlikte çekilir
+                {
+                    float hat = p.takim == 0 ? Mathf.Clamp(top.x - 18, 9, 55) : Mathf.Clamp(top.x + 18, 50, 96);
+                    hedef.x = Mathf.Lerp(hedef.x, hat, 0.8f);
+                }
+            }
+            hedef += new Vector2(Mathf.Sin(p.faz), Mathf.Cos(p.faz * 0.7f)) * 1.5f;
+            float uzak = Vector2.Distance(hedef, p.poz);
+            surat = uzak > 12 ? 6 : uzak > 4 ? 4 : 2.2f; // depar, koşu, yürüyüş
+        }
+
+        // takım arkadaşları üst üste binmesin
+        foreach (var o in oyuncular)
+        {
+            var f = p.poz - o.poz;
+            if (o != p && o.takim == p.takim && f.sqrMagnitude < 16) hedef += f.normalized * (4 - f.magnitude);
+        }
+        if (atici != null || bekleyen) { hedef = Mesafe(p, hedef); surat = 5; }
+        hedef.x = Mathf.Clamp(hedef.x, 1, 104);
+        hedef.y = Mathf.Clamp(hedef.y, 1, 67);
+
+        var yol = hedef - p.poz;
+        var istenen = yol.normalized * Mathf.Min(surat * p.tempo, yol.magnitude * 2); // yaklaşınca yavaşlar
+        p.surus = Vector2.MoveTowards(p.surus, istenen, p.ivme * dt); // ani dönüş yok
+        p.poz += p.surus * dt;
+    }
+
+    Vector2 Mesafe(Oyuncu p, Vector2 h)
+    {
+        var kullanan = atici ?? sahip;
+        if (kullanan == null || p == kullanan) return h;
+        if (tur == "penalti")
+        {
+            if (p.sira == 0 && p.takim != kullanan.takim) return new Vector2(p.ev.x < 52 ? 0.5f : 104.5f, 34);
+            h.x = nokta.x > 52.5f ? Mathf.Min(h.x, 84) : Mathf.Max(h.x, 21);
+            return h;
+        }
+        float m = tur == "tac" ? 2 : 9.15f;
+        var f = h - nokta;
+        if (p.takim != kullanan.takim && f.magnitude < m) h = nokta + (f == Vector2.zero ? Vector2.up : f.normalized) * m;
+        return h;
+    }
+
+    // Rakibin sondan ikinci oyuncusu, top ya da orta çizgi: hangisi ilerideyse
+    float OfsaytCizgisi(int hucumTakimi)
+    {
+        var xler = oyuncular.Where(o => o.takim != hucumTakimi && !o.atildi).Select(o => o.poz.x).OrderBy(x => x).ToList();
+        return hucumTakimi == 0 ? Mathf.Max(xler[xler.Count - 2], top.x, 52.5f)
+                                : Mathf.Min(xler[1], top.x, 52.5f);
+    }
+
+    void DuranTop(int takim, Vector2 yer, string ad, Oyuncu magdur = null)
+    {
+        nokta = yer;
+        hiz = Vector2.zero;
+        hizH = falso = 0;
+        sahip = atan = null;
+        sut = bekleyen = false;
+        tur = ad;
+        direktYok = ad == "tac" || ad == "ofsayt";
+        olu = ad == "penalti" || ad == "frikik" ? 2.5f : 1.2f;
+        ofsayttakiler.Clear();
+        var uygun = oyuncular.Where(o => o.takim == takim && !o.atildi).ToList();
+        if (magdur == sen || (ad == "penalti" && takim == 0 && !sen.atildi)) atici = sen;
+        else if (ad == "aut") atici = uygun.First();
+        else if (ad == "penalti") atici = uygun.Last();
+        else atici = uygun.Where(o => o.sira > 0 && o != sen).OrderBy(o => Vector2.Distance(o.poz, yer)).First();
+        olay = (ad == "tac" ? "Taç" : ad == "aut" ? "Aut atışı" : ad == "korner" ? "Korner" : ad == "ofsayt" ? "OFSAYT!" : ad) + (takim == 0 ? " - Kırmızı" : " - Beyaz");
+    }
+
+    void Bayrak(int i) => bayrakSure[i] = 2;
+
+    void HakemleriGuncelle()
+    {
+        if (dur || bitti) return;
+        float dt = Mathf.Min(Time.deltaTime, 0.05f) * oyunHizi;
+
+        // orta hakem: çapraz hat üzerinde, topa 10-15 m, pas yolundan uzak
+        var capraz = Vector2.Lerp(new Vector2(22, 18), new Vector2(83, 50), Mathf.InverseLerp(15, 90, top.x));
+        var orta = Vector2.Lerp(capraz, top, 0.4f);
+        var fark = orta - top;
+        if (fark.magnitude < 11) orta = top + (capraz - top).normalized * 11;
+        HakemYurut(0, orta, 6.2f, dt);
+
+        // yan hakemler: kendi yarı sahasında ofsayt çizgisiyle aynı hizada
+        HakemYurut(1, new Vector2(Mathf.Clamp(OfsaytCizgisi(0), 52.5f, 105), -1.5f), 7, dt);
+        HakemYurut(2, new Vector2(Mathf.Clamp(OfsaytCizgisi(1), 0, 52.5f), 69.5f), 7, dt);
+
+        for (int i = 1; i < 3; i++)
+        {
+            bayrakSure[i] -= dt;
+            bayraklar[i].localPosition = new Vector3(0.6f, bayrakSure[i] > 0 ? 0.85f : -0.15f, 0);
+        }
+    }
+
+    void HakemYurut(int i, Vector2 hedef, float enHizli, float dt)
+    {
+        Vector2 yer = hakemler[i].position, yol = hedef - yer;
+        var istenen = yol.normalized * Mathf.Min(enHizli, yol.magnitude * 1.8f);
+        hakemHiz[i] = Vector2.MoveTowards(hakemHiz[i], istenen, 10 * dt);
+        hakemler[i].position = yer + hakemHiz[i] * dt;
+    }
+
+    void Vur(Vector2 hedef, float guc, bool sutMu, float dikey)
+    {
+        hiz = (hedef - top).normalized * guc;
+        hizH = dikey;
+        atan = son = sahip;
+        ofsayttakiler.Clear();
+        if (!(bekleyen && (tur == "tac" || tur == "aut" || tur == "korner"))) // bunlardan ofsayt olmaz
+        {
+            float cizgi = OfsaytCizgisi(sahip.takim);
+            foreach (var o in oyuncular)
+                if (!o.atildi && o.takim == sahip.takim && o != sahip && (sahip.takim == 0 ? o.poz.x > cizgi + 0.3f : o.poz.x < cizgi - 0.3f))
+                    ofsayttakiler.Add(o);
+        }
+        if (!bekleyen) { direktYok = false; tur = ""; }
+        else if (tur == "penalti") tur = "";
+        bekleyen = false;
+        sahip.bekle = 0.8f;
+        sahip = null;
+        sut = sutMu;
+        sarj = 0;
+    }
+
+    void SutCek(Oyuncu p, float g)
+    {
+        if (p == sen) sutSen++;
+        olay = p.no + " numara şut çekti!";
+        float sapma = p == sen ? yonTusu.y * 3 + Random.Range(-1.8f, 1.8f) * (0.5f + g) : Random.Range(-7f, 7f);
+        falso = Random.Range(-0.12f, 0.12f);
+        Vur(Kale(p.takim) + new Vector2(0, sapma), 18 + 13 * g, true, 1 + g * g * 6);
+    }
+
+    void PasVer(Oyuncu p, bool havadan)
+    {
+        int yon = p.takim == 0 ? 1 : -1;
+        var hedef = oyuncular.Where(o => o.takim == p.takim && o != p && o.sira > 0 && !o.atildi)
+            .OrderByDescending(o => (o.poz.x - p.poz.x) * yon * 0.6f + Mathf.Min(Bosluk(o), 10) * 2
+                - Mathf.Abs(Vector2.Distance(p.poz, o.poz) - 16) * 0.5f + Random.value * 6
+                + (p == sen ? Vector2.Dot((o.poz - p.poz).normalized, bakisYonu) * 30 : o == sen ? 8 : 0))
+            .First();
+        float d = Vector2.Distance(top, hedef.poz);
+        havadan |= d > 28;
+        float t = Mathf.Clamp(d / 18, 0.7f, 2);
+        float guc = havadan ? d / t * 1.1f : Mathf.Clamp(d * 0.7f + 8, 10, 24);
+        falso = 0;
+        Vur(hedef.poz + hedef.surus * (d / guc) * 0.6f + Random.insideUnitCircle, guc, false, havadan ? 4.9f * t : 0);
+    }
+
+    void TopuAl(Oyuncu p)
+    {
+        if (ofsayttakiler.Contains(p))
+        {
+            Bayrak(p.takim == 0 ? 1 : 2);
+            DuranTop(1 - p.takim, p.poz, "ofsayt");
+            return;
+        }
+        ofsayttakiler.Clear();
+        if (p != son) direktYok = false;
+        if (!bekleyen) tur = "";
+        bool geriPas = son != null && son != p && son.takim == p.takim;
+        son = p;
+        if (atan == sen && p != sen)
+        {
+            if (p.takim == 0) { pasSen++; puan += 0.1f; }
+            else puan -= 0.1f;
+        }
+        atan = null;
+        sahip = p;
+        sut = false;
+        dusun = Random.Range(0.6f, 1.2f);
+        if (p.sira == 0 && !geriPas && CezaSahasinda(p.takim, p.poz)) { koruma = 2.5f; dusun = 2; } // kaleci elle tutar
+        if (p == sen) olay = "Top sende!  Boşluk: şut   E: pas";
+    }
+
+    void Santra(int takim)
+    {
+        foreach (var o in oyuncular) { o.poz = o.atildi ? new Vector2(-80, -80) : o.ev; o.bekle = o.kayarak = 0; o.surus = Vector2.zero; o.sure = 0; }
+        sahip = oyuncular.Where(o => o.takim == takim && !o.atildi).OrderBy(o => Mathf.Abs(o.sira - 9)).First();
+        sahip.poz = top = nokta = new Vector2(52.5f, 34);
+        hiz = Vector2.zero;
+        topH = hizH = falso = olu = 0;
+        golTakim = -1;
+        tur = "santra";
+        bekleyen = true;
+        direktYok = false;
+        atan = atici = son = null;
+        ofsayttakiler.Clear();
+        sut = false;
+        dusun = 1;
+    }
+
+    void OnGUI()
+    {
+        var yazi = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold };
+        yazi.fontSize = Mathf.RoundToInt(Screen.height / 48f);
+        foreach (var o in oyuncular) // forma numaraları
+        {
+            var e = kamera.WorldToScreenPoint(o.gorsel.position);
+            yazi.normal.textColor = Color.white;
+            if (o.takim == 1) yazi.normal.textColor = new Color(0.5f, 0.03f, 0.08f);
+            GUI.Label(new Rect(e.x - 25, Screen.height - e.y - 15, 50, 30), o.no.ToString(), yazi);
+        }
+
+        yazi.normal.textColor = Color.white;
+        yazi.fontSize = Mathf.RoundToInt(Screen.height / 35f);
+        float w = Screen.width, h = Screen.height;
+        string sure = bitti ? "Maç bitti" : (int)dakika + "'" + (ilave > 0 ? " +" + ilave : "");
+        yazi.fontSize = Mathf.RoundToInt(h / 55f);
+        GUI.Box(new Rect(8, 8, w * 0.3f, h * 0.075f), "");
+        GUI.Label(new Rect(8, 8, w * 0.3f, h * 0.038f), $"Kırmızı {golKirmizi} - {golBeyaz} Beyaz    {sure}", yazi);
+        GUI.Label(new Rect(8, 8 + h * 0.037f, w * 0.3f, h * 0.038f),
+            $"Puan: {Mathf.Clamp(puan, 1, 10):0.0}  Gol: {golSen}  Şut: {sutSen}  Pas: {pasSen}", yazi);
+        GUI.Label(new Rect(0, h * 0.9f, w, h * 0.05f), olay, yazi);
+
+        if (GUI.Button(new Rect(10, h - 40, 110, 30), dur ? "Devam et" : "Duraklat")) dur = !dur;
+        if (GUI.Button(new Rect(130, h - 40, 110, 30), "Hız: " + oyunHizi + "x"))
+            oyunHizi = oyunHizi == 4 ? 1 : oyunHizi * 2;
+    }
+}
+
+// FootballPrototype maçı yönetir, bu script 3D görüntüyü çizer.
+[DefaultExecutionOrder(100)]
+public class Stadyum3D : MonoBehaviour
+{
+    class Karakter
+    {
+        public Transform rozet, golge, halka, ok;
+        public Vector2 eski;
+        public float aci;
+    }
+
+    readonly List<Karakter> karakterler = new();
+    readonly Dictionary<Color, Sprite> armalar = new();
+    readonly Dictionary<Color, Material> boyalar = new();
+    Transform kok, top, topTakip, topGolge;
+    Material temel;
+
+    void Start()
+    {
+        // kok: x = saha boyu, y = yükseklik, z = saha eni
+        kok = new GameObject("Dunya3D").transform;
+        kok.rotation = Quaternion.Euler(-90, 0, 0);
+
+        var ornek = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        temel = ornek.GetComponent<Renderer>().sharedMaterial;
+        Destroy(ornek);
+
+        var sekiller = FindObjectsByType<SpriteRenderer>(FindObjectsSortMode.None);
+        Isik();
+        Saha();
+        Kale(0, -1);
+        Kale(105, 1);
+        Tribunler();
+        Cevre();
+
+        foreach (var s in sekiller)
+        {
+            if (s.sortingOrder <= 1) s.enabled = false; // eski 2D saha
+            if (s.sortingOrder == 10) karakterler.Add(RozetYap(s));
+            if (s.sortingOrder == 20) topTakip = s.transform;
+            if (s.sortingOrder >= 20) s.enabled = false;
+        }
+        top = TopYap();
+        var iz = top.gameObject.AddComponent<TrailRenderer>(); // pas izi
+        iz.time = 0.35f; iz.startWidth = 0.22f; iz.endWidth = 0;
+        iz.material = new Material(Shader.Find("Sprites/Default"));
+        iz.startColor = new Color(1, 1, 1, 0.7f); iz.endColor = new Color(1, 1, 1, 0);
+        topGolge = Parca(PrimitiveType.Cylinder, kok, Vector3.zero, new Vector3(0.7f, 0.01f, 0.7f), new Color(0.08f, 0.14f, 0.06f));
+    }
+
+    Transform Parca(PrimitiveType tip, Transform ana, Vector3 yer, Vector3 boyut, Color renk)
+    {
+        var o = GameObject.CreatePrimitive(tip);
+        Destroy(o.GetComponent<Collider>());
+        if (!boyalar.TryGetValue(renk, out var m))
+        {
+            m = new Material(temel) { color = renk };
+            m.SetFloat("_Smoothness", 0.05f);
+            boyalar[renk] = m;
+        }
+        o.GetComponent<Renderer>().sharedMaterial = m;
+        o.transform.SetParent(ana, false);
+        o.transform.localPosition = yer;
+        o.transform.localScale = boyut;
+        return o.transform;
+    }
+
+    Transform Kup(float x, float y, float z, float gx, float gy, float gz, Color renk) =>
+        Parca(PrimitiveType.Cube, kok, new Vector3(x, y, z), new Vector3(gx, gy, gz), renk);
+
+    void Cubuk(Vector3 a, Vector3 b, float kalinlik, Color renk)
+    {
+        var p = Parca(PrimitiveType.Cube, kok, (a + b) / 2,
+            new Vector3(kalinlik, kalinlik, Vector3.Distance(a, b)), renk);
+        p.localRotation = Quaternion.LookRotation(b - a);
+    }
+
+    void Isik()
+    {
+        var isik = FindFirstObjectByType<Light>();
+        if (isik == null) isik = new GameObject("Gunes").AddComponent<Light>();
+        isik.type = LightType.Directional;
+        isik.intensity = 1.2f;
+        isik.shadows = LightShadows.Soft;
+        isik.transform.rotation = Quaternion.LookRotation(new Vector3(0.45f, 0.25f, 0.85f));
+        RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+        RenderSettings.ambientLight = new Color(0.55f, 0.57f, 0.62f);
+    }
+
+    void Cizgi(float x1, float z1, float x2, float z2) =>
+        Cubuk(new Vector3(x1, -0.04f, z1), new Vector3(x2, -0.04f, z2), 0.18f, Color.white);
+
+    void Yay(float cx, float cz, float bas, float son)
+    {
+        for (int i = 0; i < 24; i++)
+        {
+            float a = Mathf.Lerp(bas, son, i / 24f) * Mathf.Deg2Rad;
+            float b = Mathf.Lerp(bas, son, (i + 1) / 24f) * Mathf.Deg2Rad;
+            Cizgi(cx + 9.15f * Mathf.Cos(a), cz + 9.15f * Mathf.Sin(a),
+                  cx + 9.15f * Mathf.Cos(b), cz + 9.15f * Mathf.Sin(b));
+        }
+    }
+
+    void Alan(float x, float z, float g, float e)
+    {
+        Cizgi(x, z, x + g, z); Cizgi(x + g, z, x + g, z + e);
+        Cizgi(x + g, z + e, x, z + e); Cizgi(x, z + e, x, z);
+    }
+
+    void Saha()
+    {
+        Kup(52.5f, -0.5f, 34, 170, 0.6f, 130, new Color(0.2f, 0.36f, 0.16f));
+        CimYap();
+    }
+
+    void Boru(Vector3 a, Vector3 b, float kalin, Color renk)
+    {
+        var p = Parca(PrimitiveType.Cylinder, kok, (a + b) / 2,
+            new Vector3(kalin, Vector3.Distance(a, b) / 2, kalin), renk);
+        p.localRotation = Quaternion.FromToRotation(Vector3.up, b - a);
+        Parca(PrimitiveType.Sphere, kok, b, Vector3.one * kalin, renk);
+    }
+
+    // dört köşe arasına ince ağ örer
+    void Ag(List<Vector3> n, Vector3 a, Vector3 b, Vector3 c, Vector3 d, int u, int v)
+    {
+        for (int i = 0; i <= u; i++)
+        {
+            n.Add(Vector3.Lerp(a, b, (float)i / u));
+            n.Add(Vector3.Lerp(d, c, (float)i / u));
+        }
+        for (int j = 0; j <= v; j++)
+        {
+            n.Add(Vector3.Lerp(a, d, (float)j / v));
+            n.Add(Vector3.Lerp(b, c, (float)j / v));
+        }
+    }
+
+    void Kale(float x, int yon)
+    {
+        const float h = 3.3f, z1 = 29f, z2 = 39f;
+        float ust = x + yon * 2.2f, dip = x + yon * 3.4f;
+        Color beyaz = Color.white, gri = new(0.55f, 0.58f, 0.62f);
+        var n = new List<Vector3>();
+        foreach (var z in new[] { z1, z2 })
+        {
+            Boru(new(x, 0, z), new(x, h, z), 0.45f, beyaz);              // kalın direk
+            Boru(new(x, h, z), new(ust, h - 0.15f, z), 0.12f, beyaz);
+            Boru(new(ust, h - 0.15f, z), new(dip, 1.1f, z), 0.12f, gri);  // kavisli arka destek
+            Boru(new(dip, 1.1f, z), new(dip, 0.1f, z), 0.12f, gri);
+            Boru(new(x, 0.1f, z), new(dip, 0.1f, z), 0.12f, gri);
+            Ag(n, new(x, h, z), new(ust, h - 0.15f, z), new(ust, 0, z), new(x, 0, z), 5, 7);
+            Ag(n, new(ust, h - 0.15f, z), new(dip, 1.1f, z), new(dip, 0, z), new(ust, 0, z), 3, 7);
+        }
+        Boru(new(x, h, z1), new(x, h, z2), 0.45f, beyaz);                // üst direk
+        Boru(new(ust, h - 0.15f, z1), new(ust, h - 0.15f, z2), 0.1f, gri);
+        Boru(new(dip, 0.1f, z1), new(dip, 0.1f, z2), 0.12f, gri);
+        Ag(n, new(x, h, z1), new(x, h, z2), new(ust, h - 0.15f, z2), new(ust, h - 0.15f, z1), 24, 5);
+        Ag(n, new(ust, h - 0.15f, z1), new(ust, h - 0.15f, z2), new(dip, 1.1f, z2), new(dip, 1.1f, z1), 24, 4);
+        Ag(n, new(dip, 1.1f, z1), new(dip, 1.1f, z2), new(dip, 0, z2), new(dip, 0, z1), 24, 4);
+
+        var ag = new Mesh();
+        ag.SetVertices(n);
+        var sira = new int[n.Count];
+        for (int i = 0; i < n.Count; i++) sira[i] = i;
+        ag.SetIndices(sira, MeshTopology.Lines, 0);
+        var nesne = new GameObject("Ag");
+        nesne.transform.SetParent(kok, false);
+        nesne.AddComponent<MeshFilter>().mesh = ag;
+        nesne.AddComponent<MeshRenderer>().sharedMaterial = new Material(Shader.Find("Sprites/Default")) { color = new Color(1, 1, 1, 0.65f) };
+    }
+
+    void Tribunler()
+    {
+        Color beton = new(0.3f, 0.31f, 0.33f);
+        Color[] seyirci = { new(0.72f, 0.1f, 0.14f), Color.white, new(0.45f, 0.08f, 0.1f), new(0.8f, 0.6f, 0.5f) };
+        for (int sira = 0; sira < 8; sira++)
+        {
+            float y = sira * 1.2f + 0.5f, d = sira * 1.8f;
+            Kup(52.5f, y / 2, 74.4f + d, 130, y, 1.8f, beton);
+            Kup(-7 - d, y / 2, 38, 1.8f, y, 76, beton);
+            Kup(112 + d, y / 2, 38, 1.8f, y, 76, beton);
+            for (float x = -10; x < 116; x += 1.1f)
+                if (Mathf.Abs(x % 30) > 2) // merdiven boşlukları
+                    Kup(x, y + 0.6f, 74.4f + d, 0.9f, 1.2f, 0.7f, seyirci[Random.Range(0, 4)]);
+            for (float z = 2; z < 74; z += 1.7f)
+            {
+                Kup(-7 - d, y + 0.6f, z, 0.7f, 1.2f, 0.9f, seyirci[Random.Range(0, 4)]);
+                Kup(112 + d, y + 0.6f, z, 0.7f, 1.2f, 0.9f, seyirci[Random.Range(0, 4)]);
+            }
+        }
+    }
+
+    void Yazi(string metin, float x, float y, float z, Color renk)
+    {
+        var font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        var t = new GameObject("Reklam").AddComponent<TextMesh>();
+        t.transform.SetParent(kok, false);
+        t.transform.localPosition = new Vector3(x, y, z);
+        t.font = font;
+        t.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+        t.text = metin; t.color = renk;
+        t.anchor = TextAnchor.MiddleCenter;
+        t.fontStyle = FontStyle.Bold;
+        t.fontSize = 60;
+        t.characterSize = 0.2f;
+    }
+
+    void Cevre()
+    {
+        Color lacivert = new(0.05f, 0.14f, 0.32f), siyah = new(0.07f, 0.07f, 0.08f), gri = new(0.7f, 0.72f, 0.75f);
+        Kup(52.5f, 0.9f, 71.5f, 112, 1.8f, 0.4f, lacivert);
+        for (int i = 0; i < 6; i++)
+        {
+            float x = i * 18 + 5;
+            Yazi("ZREBİGAMES", x, 0.9f, 71.2f, Color.white);
+            Kup(x + 9, 0.9f, 71.25f, 4, 1.2f, 0.1f, Color.white);
+            Yazi("ZRB", x + 9, 0.9f, 71.1f, lacivert);
+        }
+        Kup(-4.5f, 0.9f, 35.75f, 0.4f, 1.8f, 71.5f, lacivert);
+        Kup(109.5f, 0.9f, 35.75f, 0.4f, 1.8f, 71.5f, lacivert);
+        foreach (var x in new[] { -7f, 112f }) Kup(x, 3, 72, 6, 6, 5, new Color(0.7f, 0.08f, 0.1f)); // köşe tünelleri
+        foreach (var x in new[] { 0f, 105f })
+            foreach (var z in new[] { 0f, 68f })
+            {
+                Kup(x, 1, z, 0.12f, 2, 0.12f, Color.white);
+                Kup(x + 0.4f, 1.8f, z, 0.8f, 0.45f, 0.08f, Color.yellow);
+            }
+        foreach (var bas in new[] { 18f, 61f }) // teknik alan ve cam kulübeler
+        {
+            for (float x = bas; x < bas + 26; x += 2) { Cizgi(x, -3, x + 1.2f, -3); }
+            for (float z = -9; z < -3; z += 2) { Cizgi(bas, z, bas, z + 1.2f); Cizgi(bas + 26, z, bas + 26, z + 1.2f); }
+            Kup(bas + 13, 0.3f, -10.5f, 20, 0.6f, 2, gri);
+            for (int i = 0; i <= 10; i++) Kup(bas + 3 + i * 2, 1, -10.5f, 0.12f, 1.6f, 2, Color.white);
+            Kup(bas + 13, 1.85f, -10.5f, 20.2f, 0.12f, 0.3f, Color.white);
+        }
+        Kup(52.5f, 1, -10, 6, 2, 3, siyah); // oyuncu tüneli
+        Color[] forma = { new(0.95f, 0.45f, 0.1f), new(0.15f, 0.55f, 0.3f), new(0.15f, 0.25f, 0.6f) };
+        foreach (var bas in new[] { -10f, 93f })
+        {
+            Kup(bas + 11, 0.6f, -5.5f, 24, 1.2f, 0.5f, siyah); // alçak siyah panolar
+            for (int i = 0; i < 3; i++)
+                Parca(PrimitiveType.Capsule, kok, new Vector3(bas + 6 + i * 6, 0.8f, -7), new Vector3(0.8f, 0.8f, 0.8f), forma[i]);
+        }
+        Parca(PrimitiveType.Capsule, kok, new Vector3(44, 1, -2.5f), new Vector3(0.7f, 1, 0.7f), siyah); // dördüncü hakem
+    }
+
+    static float Kenar(float x, float z, float x1, float z1, float g, float e)
+    {
+        float dx = Mathf.Max(x1 - x, 0, x - x1 - g), dz = Mathf.Max(z1 - z, 0, z - z1 - e);
+        if (dx > 0 || dz > 0) return Mathf.Sqrt(dx * dx + dz * dz);
+        return Mathf.Min(x - x1, x1 + g - x, z - z1, z1 + e - z);
+    }
+
+    static float CizgiUzakligi(float x, float z)
+    {
+        float yx = Mathf.Min(x, 105 - x); // sağ yarı solun aynası
+        float d = Mathf.Min(Kenar(x, z, 0, 0, 105, 68), Kenar(yx, z, 0, 13.85f, 16.5f, 40.3f), Kenar(yx, z, 0, 24.85f, 5.5f, 18.3f));
+        if (z > 0 && z < 68) d = Mathf.Min(d, Mathf.Abs(x - 52.5f));
+        float orta = Vector2.Distance(new Vector2(x, z), new Vector2(52.5f, 34));
+        d = Mathf.Min(d, Mathf.Abs(orta - 9.15f), orta - 0.15f);
+        float nokta = Vector2.Distance(new Vector2(yx, z), new Vector2(11, 34));
+        if (yx > 16.5f) d = Mathf.Min(d, Mathf.Abs(nokta - 9.15f));
+        return Mathf.Min(d, nokta - 0.15f);
+    }
+
+    void CimYap()
+    {
+        const int en = 1550, boy = 950; // 10 piksel = 1 metre
+        var doku = new Texture2D(en, boy) { anisoLevel = 8, wrapMode = TextureWrapMode.Clamp };
+        var renkler = new Color[en * boy];
+        for (int py = 0; py < boy; py++)
+            for (int px = 0; px < en; px++)
+            {
+                float x = px / 10f - 25, z = py / 10f - 15;
+                bool acik = Mathf.FloorToInt(x / 5.25f + 16) % 2 == 0;
+                Color c = acik ? new Color(0.36f, 0.53f, 0.23f) : new Color(0.27f, 0.43f, 0.18f);
+                float tane = Random.Range(0.86f, 1.14f);                       // ince çim taneleri
+                float tel = Mathf.PerlinNoise(px * 0.7f, py * 0.18f) - 0.5f;   // çim telleri
+                float leke = Mathf.PerlinNoise(x * 0.12f + 9, z * 0.12f + 4) - 0.5f;
+                c *= tane + tel * 0.3f + leke * 0.18f;
+                float kaplama = Mathf.Clamp01((0.11f - CizgiUzakligi(x, z)) * 10 + 0.5f);
+                c = Color.Lerp(c, new Color(0.88f, 0.9f, 0.86f) * (0.85f + tane * 0.15f), kaplama * 0.92f);
+
+                // çatı gölgesi: üst kenar + sağ taraf, kafes desenli
+                float sinir = 88 + (68 - z) * 0.12f + Mathf.Sin(z * 0.35f) * 1.5f;
+                float golge = Mathf.Max(Mathf.InverseLerp(sinir - 2, sinir + 2, x), Mathf.InverseLerp(63, 66, z));
+                bool kafes = x > sinir + 3 && (Mathf.Repeat(x + z * 0.5f, 7) < 1.3f || Mathf.Repeat(z - x * 0.3f, 8) < 1.3f);
+                c *= 1 - golge * (kafes ? 0.45f : 0.3f);
+                c.a = 1;
+                renkler[py * en + px] = c;
+            }
+        doku.SetPixels(renkler);
+        doku.Apply();
+
+        var zemin = Parca(PrimitiveType.Quad, kok, new Vector3(52.5f, -0.12f, 32.5f), new Vector3(155, 95, 1), Color.white);
+        zemin.localRotation = Quaternion.Euler(90, 0, 0);
+        zemin.GetComponent<Renderer>().sharedMaterial = new Material(temel) { color = Color.white, mainTexture = doku };
+        zemin.GetComponent<Renderer>().sharedMaterial.SetFloat("_Smoothness", 0);
+    }
+
+    // Nakış arma: iplik kenar, kumaş dokusu, kesik beyaz dikiş, sağda yay
+    Sprite Arma(Color ana)
+    {
+        if (armalar.TryGetValue(ana, out var hazir)) return hazir;
+        const int n = 256;
+        var doku = new Texture2D(n, n);
+        bool beyazForma = ana == Color.white;
+        Color kumas = beyazForma ? new Color(0.92f, 0.92f, 0.9f) : ana;
+        Color yay = beyazForma ? new Color(0.75f, 0.1f, 0.14f) : new Color(1, 0.74f, 0.04f);
+        for (int px = 0; px < n; px++)
+            for (int py = 0; py < n; py++)
+            {
+                float x = (px - 127.5f) / 127.5f, y = (py - 127.5f) / 127.5f;
+                float r = Mathf.Sqrt(x * x + y * y), a = Mathf.Atan2(y, x);
+                float orgu = (px / 3 + py / 3) % 2 == 0 ? 0.88f : 1.04f;
+                Color c = kumas * (orgu + Random.Range(-0.05f, 0.05f));
+                if (x > 0.04f && r > 0.62f) c = yay * (0.86f + 0.14f * Mathf.Sin(a * 190));
+                if (x > 0 && r > 0.595f && (r < 0.625f || x < 0.04f)) c = kumas * 0.65f;
+                if (r > 0.83f) c = kumas * (0.78f + 0.25f * Mathf.Sin(a * 85 + r * 70)) * (r < 0.855f ? 0.7f : 1);
+                if (Mathf.Abs(r - 0.755f) < 0.018f && Mathf.Sin(a * 42) > -0.35f) c = Color.white * 0.96f;
+                c *= 1 + y * 0.16f; // hafif kabarıklık
+                c.a = Mathf.Clamp01((0.975f + 0.012f * Mathf.Sin(a * 70) - r) * 80);
+                doku.SetPixel(px, py, c);
+            }
+        doku.Apply();
+        return armalar[ana] = Sprite.Create(doku, new Rect(0, 0, n, n), new Vector2(0.5f, 0.5f), n);
+    }
+
+    Sprite Isaret(bool ucgen)
+    {
+        const int n = 128;
+        var doku = new Texture2D(n, n);
+        for (int px = 0; px < n; px++)
+            for (int py = 0; py < n; py++)
+            {
+                float x = (px - 63.5f) / 63.5f, y = (py - 63.5f) / 63.5f, r = Mathf.Sqrt(x * x + y * y);
+                float a = ucgen ? (Mathf.Abs(x) < (y + 0.8f) * 0.55f && y < 0.7f ? 1 : 0)
+                    : Mathf.Clamp01((0.11f - Mathf.Abs(r - 0.82f)) * 25) + (r < 0.82f ? r * r * 0.35f : 0);
+                if (!ucgen && Mathf.Repeat(Mathf.Atan2(y, x) * Mathf.Rad2Deg, 90) < 14) a = 0;
+                doku.SetPixel(px, py, new Color(1, 1, 1, a));
+            }
+        doku.Apply();
+        return Sprite.Create(doku, new Rect(0, 0, n, n), new Vector2(0.5f, 0.5f), n);
+    }
+
+    Karakter RozetYap(SpriteRenderer s)
+    {
+        var golge = new GameObject("Golge").AddComponent<SpriteRenderer>();
+        golge.sprite = s.sprite;
+        golge.color = new Color(0, 0, 0, 0.35f);
+        golge.sortingOrder = 5;
+        golge.transform.localScale = new Vector3(1.6f, 1, 1);
+
+        var k = new Karakter { rozet = s.transform, golge = golge.transform, eski = s.transform.position };
+        s.sprite = Arma(s.color);
+        s.color = Color.white;
+        s.transform.localScale = Vector3.one * 2.3f;
+
+        foreach (var c in s.GetComponentsInChildren<SpriteRenderer>())
+        {
+            if (c.sortingOrder == 9) // benim karakterim
+            {
+                var neon = new Color(0.1f, 1, 0.9f);
+                var h = new GameObject("Halka").AddComponent<SpriteRenderer>();
+                h.sprite = Isaret(false); h.color = neon; h.sortingOrder = 6;
+                h.transform.localScale = Vector3.one * 3.8f;
+                var o = new GameObject("Ok").AddComponent<SpriteRenderer>();
+                o.sprite = Isaret(true); o.color = neon; o.sortingOrder = 30;
+                o.transform.localScale = Vector3.one * 1.3f;
+                k.halka = h.transform; k.ok = o.transform;
+            }
+            if (c.sortingOrder == 9) c.enabled = false;
+        }
+        return k;
+    }
+
+    Transform TopYap()
+    {
+        // 12 beşgen + 20 altıgen merkezi: klasik futbol topu
+        const float f = 1.618f;
+        var merkez = new List<Vector3>();
+        foreach (int a in new[] { -1, 1 })
+            foreach (int b in new[] { -1, 1 })
+            {
+                merkez.Add(new Vector3(0, a, b * f).normalized);
+                merkez.Add(new Vector3(a, b * f, 0).normalized);
+                merkez.Add(new Vector3(b * f, 0, a).normalized);
+            }
+        for (int i = 0; i < 12; i++)
+            for (int j = i + 1; j < 12; j++)
+                for (int k = j + 1; k < 12; k++)
+                    if (Vector3.Angle(merkez[i], merkez[j]) < 70 && Vector3.Angle(merkez[i], merkez[k]) < 70
+                        && Vector3.Angle(merkez[j], merkez[k]) < 70)
+                        merkez.Add((merkez[i] + merkez[j] + merkez[k]).normalized);
+
+        var doku = new Texture2D(512, 256);
+        for (int px = 0; px < 512; px++)
+            for (int py = 0; py < 256; py++)
+            {
+                float boylam = px / 512f * Mathf.PI * 2, enlem = (py / 255f - 0.5f) * Mathf.PI;
+                var d = new Vector3(Mathf.Cos(enlem) * Mathf.Cos(boylam), Mathf.Sin(enlem), Mathf.Cos(enlem) * Mathf.Sin(boylam));
+                float bir = -1, iki = -1; int en = 0;
+                for (int i = 0; i < merkez.Count; i++)
+                {
+                    float c = Vector3.Dot(d, merkez[i]);
+                    if (c > bir) { iki = bir; bir = c; en = i; }
+                    else if (c > iki) iki = c;
+                }
+                var renk = en < 12 ? new Color(0.06f, 0.06f, 0.08f) : new Color(0.96f, 0.96f, 0.94f);
+                if (bir - iki < 0.008f) renk = new Color(0.35f, 0.35f, 0.38f); // dikiş
+                doku.SetPixel(px, py, renk);
+            }
+        doku.Apply();
+
+        var t = Parca(PrimitiveType.Sphere, kok, Vector3.zero, Vector3.one * 0.7f, Color.white);
+        var m = new Material(temel) { color = Color.white, mainTexture = doku };
+        m.SetFloat("_Smoothness", 0.45f);
+        t.GetComponent<Renderer>().sharedMaterial = m;
+        return t;
+    }
+
+    void LateUpdate()
+    {
+        var bakis = Camera.main != null ? Camera.main.transform.rotation : Quaternion.identity;
+        foreach (var k in karakterler)
+        {
+            Vector2 yer = k.rozet.position;
+            float yol = Vector2.Distance(yer, k.eski);
+            var onceki = k.eski;
+            k.eski = yer;
+            if (yol > 3) yol = 0; // santraya ışınlanma
+
+            float egim = Mathf.Clamp((yer.x - onceki.x) / Mathf.Max(Time.deltaTime, 0.001f), -6, 6);
+            if (yol == 0) egim = 0;
+            k.aci = Mathf.Lerp(k.aci, -egim, Time.deltaTime * 6);
+            k.rozet.position = new Vector3(yer.x, yer.y, -1.05f);
+            k.rozet.rotation = bakis * Quaternion.Euler(0, 0, k.aci);
+            k.golge.position = new Vector3(yer.x + 0.35f, yer.y - 0.1f, -0.02f);
+            if (k.halka != null)
+            {
+                k.halka.position = new Vector3(yer.x, yer.y, -0.05f);
+                k.halka.rotation = Quaternion.Euler(0, 0, Time.time * 90);
+                k.ok.position = new Vector3(yer.x, yer.y, -3.6f - Mathf.Sin(Time.time * 5) * 0.25f);
+                k.ok.rotation = bakis;
+            }
+        }
+        if (topTakip != null)
+        {
+            var yeni = new Vector3(topTakip.position.x, 0.36f + GetComponent<FootballPrototype>().TopYuksekligi, topTakip.position.y);
+            topGolge.localPosition = new Vector3(yeni.x, 0, yeni.z);
+            var gidis = yeni - top.localPosition;
+            if (gidis.magnitude < 3) // yuvarlanma
+                top.localRotation = Quaternion.AngleAxis(gidis.magnitude / 0.35f * Mathf.Rad2Deg,
+                    Vector3.Cross(Vector3.up, gidis)) * top.localRotation;
+            top.localPosition = yeni;
+        }
+    }
+}

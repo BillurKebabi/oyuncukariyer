@@ -1,0 +1,6 @@
+{
+  "name": "Pitchline 26 — Player Career Match Engine",
+  "description": "Football Manager 26 inspired 2.5D stadium match engine prototype with direct footballer career gameplay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
